@@ -9,7 +9,7 @@ import requests
 
 from config import BACKEND_BASE_URL
 
-REQUEST_TIMEOUT_SECONDS = 20
+REQUEST_TIMEOUT_SECONDS = 60
 
 
 class AskApiError(Exception):

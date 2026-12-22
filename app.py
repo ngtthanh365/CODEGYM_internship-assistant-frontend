@@ -1,6 +1,6 @@
 import streamlit as st
 
-from api_client import AskApiError, ask_question
+from services.api_client import AskApiError, ask_question
 from config import BACKEND_BASE_URL
 
 st.set_page_config(
