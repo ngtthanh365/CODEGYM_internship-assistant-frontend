@@ -1,0 +1,82 @@
+<script>
+(() => {
+    const root = document.querySelector(".st-key-intern");
+    if (!root || root.dataset.chatReady) return;
+    root.dataset.chatReady = "true";
+
+    // A Streamlit form only sends its value on submit. Keep live hints local.
+    let lastError;
+    function syncField() {
+        const field = root.querySelector("textarea");
+        const count = root.querySelector(".compose-count");
+        if (!field || !count) return;
+        const text = field.value.length + "/2000";
+        if (count.textContent !== text) count.textContent = text;
+
+        const validation = root.querySelector('[class*="st-key-validation-"]');
+        const error = validation?.querySelector('[data-testid="stAlert"]');
+        if (!error) return;
+        if (validation.className !== lastError) {
+            lastError = validation.className;
+            error.hidden = false;
+            field.focus({preventScroll: true});
+        }
+        if (field.value.trim()) error.hidden = true;
+    }
+    root.addEventListener("input", syncField);
+    root.addEventListener("keydown", event => {
+        if (event.target.matches("textarea") && event.key === "Enter" &&
+            (event.ctrlKey || event.metaKey) && root.querySelector(".lookup")) {
+            event.preventDefault();
+            event.stopPropagation();
+        }
+    }, true);
+
+    // Follow a new turn, but don't move a reader who scrolled back to vote.
+    const history = root.querySelector(".st-key-conversation");
+    let lastTurn, lastCard, follow = true;
+    let previousTop = history.scrollTop;
+    let width = history.clientWidth;
+    history.addEventListener("scroll", () => {
+        // A sidebar breakpoint can reflow every message before resize runs.
+        if (history.clientWidth !== width) return;
+        const top = history.scrollTop;
+        if (history.scrollHeight - top - history.clientHeight < 16) follow = true;
+        else if (top < previousTop) follow = false;
+        previousTop = top;
+    }, {passive: true});
+
+    // Streamlit can mount the answer, sources and feedback in separate frames.
+    // Observe the latest card until the next question replaces it.
+    function followLatest() {
+        width = history.clientWidth;
+        if (lastCard && follow) {
+            history.scrollTop = history.scrollHeight;
+            previousTop = history.scrollTop;
+        }
+    }
+    const sizes = new ResizeObserver(followLatest);
+    sizes.observe(history);
+
+    function update() {
+        syncField();
+        const turns = history.querySelectorAll('[class*="st-key-turn-"]');
+        const latest = turns[turns.length - 1];
+        const id = latest?.className.match(/st-key-turn-([a-f0-9]+)/)?.[1];
+        if (lastCard !== latest) {
+            if (lastCard) sizes.unobserve(lastCard);
+            if (latest) sizes.observe(latest);
+            lastCard = latest;
+        }
+        if (id !== lastTurn) {
+            lastTurn = id;
+            follow = true;
+            if (latest) followLatest();
+            else history.scrollTop = 0;
+        }
+    }
+    const observer = new MutationObserver(() => requestAnimationFrame(update));
+    observer.observe(root, {childList: true, subtree: true, characterData: true});
+    requestAnimationFrame(update);
+})();
+</script>
