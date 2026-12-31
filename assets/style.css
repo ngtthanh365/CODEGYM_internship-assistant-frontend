@@ -91,6 +91,8 @@ section[data-testid="stSidebar"]:not([data-collapsed="true"]):not([aria-expanded
 }
 
 .brand-lockup img {
+    aspect-ratio: 156 / 57;
+    object-fit: contain;
     width: 156px;
     max-width: calc(100% - 40px);
 }
