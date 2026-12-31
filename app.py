@@ -1,5 +1,9 @@
-
+import base64
 import html
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from uuid import uuid4
+
 import streamlit as st
 
 from services.api_client import (
@@ -16,10 +20,10 @@ from config import BACKEND_BASE_URL
 # =========================================
 
 st.set_page_config(
-    page_title="InternHub – Hỏi đáp thực tập",
+    page_title="InternHub QA – Hỏi đáp thực tập",
     page_icon="🎓",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="auto",
 )
 
 
@@ -39,15 +43,10 @@ with open("assets/style.css", "r", encoding="utf-8") as css_file:
 # =========================================
 
 defaults = {
-    "result": None,
-    "error": None,
-    "last_question": "",
+    "turns": [],
     "question_input": "",
-    "sample_question_pending": None,
-    "error_request_id": None,
-    "rated_request_ids": [],
-    "feedback_message": None,
-    "feedback_error": None,
+    "input_error": None,
+    "ratings": {},
 }
 
 for key, value in defaults.items():
@@ -55,33 +54,122 @@ for key, value in defaults.items():
         st.session_state[key] = value
 
 
-# =========================================
-# SAMPLE QUESTIONS
-# =========================================
-
+# Short labels keep the cards compact. Always submit the full question.
 sample_questions = [
-    "Hành trình của thực tập sinh tại CodeGym sẽ làm những gì?",
-    "Đội ngũ đồng hành và hướng dẫn trong giai đoạn thực tập gồm những ai?",
-    "Thời gian thực tập K17 bắt đầu và kết thúc khi nào, một nhóm dự án gồm bao nhiêu sinh viên?",
-    "Trong lúc làm dự án mình có được dùng AI hỗ trợ code không và cần lưu ý quy định gì?",
-    "Mình cần hoàn thành những khóa nào trên LMS trong đợt thực tập?",
+    (
+        "Hành trình thực tập", "route",
+        "Hành trình của thực tập sinh tại CodeGym sẽ làm những gì?",
+    ),
+    (
+        "Đội ngũ đồng hành", "group",
+        "Đội ngũ đồng hành và hướng dẫn trong giai đoạn thực tập gồm những ai?",
+    ),
+    (
+        "Lịch và nhóm K17", "calendar_month",
+        "Thời gian thực tập K17 bắt đầu và kết thúc khi nào, một nhóm dự án gồm bao nhiêu sinh viên?",
+    ),
+    (
+        "Quy định dùng AI", "code",
+        "Trong lúc làm dự án mình có được dùng AI hỗ trợ code không và cần lưu ý quy định gì?",
+    ),
+    (
+        "Khóa học LMS", "menu_book",
+        "Mình cần hoàn thành những khóa nào trên LMS trong đợt thực tập?",
+    ),
 ]
 
 
-def select_sample_question(sample):
-    st.session_state.question_input = sample
-    st.session_state.sample_question_pending = sample
-
-
 def new_question():
-    st.session_state.result = None
-    st.session_state.error = None
-    st.session_state.last_question = ""
-    st.session_state.question_input = ""
-    st.session_state.sample_question_pending = None
-    st.session_state.error_request_id = None
-    st.session_state.feedback_message = None
-    st.session_state.feedback_error = None
+    state = st.session_state
+    state.turns = []
+    state.question_input = ""
+    state.input_error = None
+    state.pop("pending_ask", None)
+    state.pop("retry_question", None)
+
+
+@st.cache_resource(show_spinner=False)
+def ask_pool():
+    # Only HTTP calls run in workers. All chat data belongs to the session.
+    return ThreadPoolExecutor(thread_name_prefix="internhub-ask")
+
+
+def queue_question(sample=None):
+    state = st.session_state
+    if "pending_ask" in state:
+        return
+
+    question = (state.question_input if sample is None else sample).strip()
+    state.question_input = ""
+    # Identify a fresh validation attempt even if the same error is repeated.
+    state.input_error = None if question else uuid4().hex
+    if not question:
+        return
+
+    turn = {
+        "id": uuid4().hex,
+        "question": question,
+        "status": "loading",
+        "answer": "",
+        "sources": [],
+        "request_id": None,
+        "error": None,
+        "rating": None,
+        "feedback_error": None,
+    }
+    state.turns.append(turn)
+    # A rerun (e.g. voting on a previous answer) reuses this same request.
+    state.pending_ask = ask_pool().submit(ask_question, question)
+
+
+def finish_question():
+    state = st.session_state
+    job = state.pending_ask
+    turn = state.turns[-1]
+    try:
+        result = job.result()
+    except AskApiError as exc:
+        result = {"status": "error", "error": exc.user_message, "request_id": exc.request_id}
+    except Exception:
+        result = {
+            "status": "error",
+            "error": "Đã xảy ra lỗi không mong muốn. Vui lòng thử lại sau.",
+        }
+
+    # Ignore late responses after the user started a new conversation.
+    if state.get("pending_ask") is not job:
+        return
+    for key in ("status", "answer", "sources", "request_id", "error"):
+        if key in result:
+            turn[key] = result[key]
+    if turn["error"]:
+        state.retry_question = turn["question"]
+    else:
+        turn["rating"] = state.ratings.get(turn["request_id"])
+    del state.pending_ask
+    st.rerun()
+
+
+def rate_answer(turn, rating):
+    state = st.session_state
+    request_id = turn["request_id"]
+    if request_id in state.ratings:
+        return
+    try:
+        receipt = submit_feedback(request_id, rating)
+    except AskApiError as exc:
+        turn["feedback_error"] = exc.user_message
+        return
+
+    # HTTP 409 confirms an earlier vote but doesn't identify its value.
+    saved = rating if receipt["status"] == "saved" else "already_rated"
+    if receipt["status"] == "saved":
+        turn["animate_feedback"] = True
+    state.ratings[request_id] = saved
+    for item in state.turns:
+        if item["request_id"] == request_id:
+            item["rating"] = saved
+            item["feedback_error"] = None
 
 
 # =========================================
@@ -675,454 +763,208 @@ def render_statistics():
     st.html(mentor_html)
 
 
-# =========================================
-# SIDEBAR
-# =========================================
-
-with st.sidebar:
-
-    st.markdown(
-        """
-        <div class="brand-area">
-            <div class="brand-logo">🎓</div>
-            <div>
-                <div class="brand-title">InternHub</div>
-                <div class="brand-subtitle">INTERNSHIP ASSISTANT</div>
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    st.markdown(
-        '<div class="sidebar-label">KHÔNG GIAN DÀNH CHO</div>',
-        unsafe_allow_html=True,
-    )
-
-    user_role = st.radio(
-        "Vai trò",
-        ["Thực tập sinh", "Mentor / PO"],
-        horizontal=True,
-        label_visibility="collapsed",
-        key="user_role",
-    )
-
-    st.markdown("---")
-
-    if st.button(
-        "＋  Câu hỏi mới",
-        use_container_width=True,
-        key="new_question_button",
-        disabled=user_role != "Thực tập sinh",
-    ):
-        new_question()
-        st.rerun()
-
-    st.markdown(
-        """
-        <div class="sidebar-help">
-            <div class="help-icon">✦</div>
-            <div class="help-title">Cần hỗ trợ?</div>
-            <div class="help-description">
-                Hỏi mentor nếu bạn cần giải đáp thêm
-                về quá trình thực tập.
-            </div>
-        </div>
-
-        <div class="sidebar-notice">
-            <span>ⓘ</span>
-            Không nhập thông tin cá nhân.
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    st.markdown("---")
-
-    with st.expander("⚙️ Cài đặt kết nối"):
-        st.caption("Backend đang sử dụng:")
-        st.code(BACKEND_BASE_URL, language=None)
-        st.caption("Địa chỉ được đọc từ BACKEND_BASE_URL.")
-
-    st.markdown(
-        """
-        <div class="sidebar-footer">
-            InternHub · 2026
-        </div>
-        """,
-        unsafe_allow_html=True,
+def brand_html():
+    logo = Path(__file__).parent / "assets" / "internhub-logo.webp"
+    image = base64.b64encode(logo.read_bytes()).decode("ascii")
+    return (
+        '<div class="brand-lockup">'
+        f'<img src="data:image/webp;base64,{image}" alt="InternHub by CodeGym">'
+        '<span>QA</span></div>'
     )
 
 
-# =========================================
-# MAIN CONTENT - INTERN
-# =========================================
-
-if user_role == "Thực tập sinh":
-
-    # MAIN HEADER
-
-    st.markdown(
-        """
-        <div class="main-topbar">
-            <div class="topbar-breadcrumb">
-                InternHub <span>/</span> Hỏi đáp thực tập
-            </div>
-            <div class="topbar-status">
-                <span class="status-dot"></span>
-                Trợ lý trực tuyến
-            </div>
-        </div>
-
-        <div class="page-hero">
-            <div class="hero-tag">INTERNHUB ASSISTANT</div>
-            <h1>Hỏi đáp thực tập</h1>
-            <p>
-                Tra cứu sổ tay thực tập, tìm hiểu quy định
-                và nhận câu trả lời kèm nguồn tham chiếu.
-            </p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    # QUESTION COMPOSER
-
-    st.markdown(
-        """
-        <div class="composer-heading">
-            <div class="composer-heading-icon">✦</div>
-            <div>
-                <div class="composer-title">
-                    Bạn muốn tìm hiểu điều gì?
-                </div>
-                <div class="composer-description">
-                    Nhập câu hỏi hoặc chọn một gợi ý bên dưới.
-                </div>
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    # FORM
-
-    with st.form(
-        key="ask_form",
-        clear_on_submit=False,
-    ):
-
-        question = st.text_area(
-            "Câu hỏi của bạn",
-            placeholder="Nhập câu hỏi bạn muốn tìm hiểu...",
-            height=110,
-            max_chars=2000,
-            label_visibility="collapsed",
-            key="question_input",
-        )
-
-        form_col1, form_col2 = st.columns([7, 1])
-
-        with form_col1:
+def render_sidebar():
+    with st.sidebar:
+        st.html(brand_html())
+        intern = st.session_state.get("user_role", "Thực tập sinh") == "Thực tập sinh"
+        with st.container(key="current_page"):
             st.markdown(
-                '<div class="input-hint">Enter để gửi câu hỏi qua nút gửi · '
-                'Hãy đối chiếu câu trả lời với nguồn tham khảo.</div>',
-                unsafe_allow_html=True,
+                ":material/chat_bubble: Hỏi đáp"
+                if intern else ":material/bar_chart: Thống kê sử dụng"
             )
-
-        with form_col2:
-            submitted = st.form_submit_button(
-                "Gửi ↑",
-                type="primary",
+        if intern:
+            st.button(
+                ":material/add: Câu hỏi mới",
+                key="new_question_button",
                 use_container_width=True,
+                on_click=new_question,
             )
 
-    # SAMPLE QUESTIONS
+        with st.container(key="sidebar_bottom"):
+            role = st.radio(
+                "Vai trò",
+                ["Thực tập sinh", "Mentor / PO"],
+                horizontal=True,
+                label_visibility="collapsed",
+                key="user_role",
+            )
+            with st.expander("Cài đặt kết nối"):
+                st.caption("Backend đang sử dụng")
+                st.code(BACKEND_BASE_URL, language=None)
+            if intern:
+                st.markdown(":material/group: Cần hỗ trợ? Hỏi mentor.")
+            with st.container(key="privacy"):
+                st.markdown(":material/shield: Không nhập thông tin cá nhân.")
+    return role
 
-    with st.container(key="sample_questions"):
 
-        st.markdown(
-            """
-            <div class="sample-section">
-                <div class="sample-title">Câu hỏi thường gặp</div>
-                <div class="sample-description">
-                    Chọn một câu hỏi để InternHub tự động tra cứu.
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
+def render_suggestions():
+    with st.container(key="welcome"):
+        st.html(
+            '<div class="welcome-copy">'
+            '<h2>Bạn muốn <span>hỏi gì?</span></h2>'
+            '<p>Tra cứu sổ tay thực tập, kèm nguồn tham chiếu.</p>'
+            '<strong>Câu hỏi thường gặp</strong></div>'
         )
-
-        for i in range(0, len(sample_questions), 2):
-
-            col1, col2 = st.columns(2)
-
-            with col1:
+        with st.container(key="sample_questions"):
+            for index, (label, icon, question) in enumerate(sample_questions):
                 st.button(
-                    f"✦  {sample_questions[i]}",
-                    key=f"sample_question_{i}",
+                    f":material/{icon}: {label}",
+                    help=question,
+                    key=f"sample_question_{index}",
                     use_container_width=True,
-                    on_click=select_sample_question,
-                    args=(sample_questions[i],),
+                    on_click=queue_question,
+                    args=(question,),
                 )
 
-            if i + 1 < len(sample_questions):
-                with col2:
-                    st.button(
-                        f"✦  {sample_questions[i + 1]}",
-                        key=f"sample_question_{i + 1}",
-                        use_container_width=True,
-                        on_click=select_sample_question,
-                        args=(sample_questions[i + 1],),
-                    )
 
-    # AUTO SUBMIT SAMPLE QUESTION
-
-    sample_pending = st.session_state.sample_question_pending
-
-    if sample_pending:
-        question = sample_pending
-        st.session_state.sample_question_pending = None
-        submitted = True
-
-    # PROCESS QUESTION
-
-    if submitted:
-
-        if not question or not question.strip():
-
-            st.session_state.error = (
-                "Vui lòng nhập câu hỏi trước khi gửi."
-            )
-            st.session_state.result = None
-
-        else:
-
-            current_question = question.strip()
-
-            st.session_state.error = None
-            st.session_state.error_request_id = None
-            st.session_state.result = None
-            st.session_state.last_question = current_question
-            st.session_state.feedback_message = None
-            st.session_state.feedback_error = None
-
-            try:
-                with st.spinner(
-                    "InternHub đang tìm kiếm thông tin..."
-                ):
-                    result = ask_question(current_question)
-
-                st.session_state.result = result
-
-            except AskApiError as exc:
-
-                st.session_state.error = exc.user_message
-
-                if exc.request_id:
-                    st.session_state.error_request_id = exc.request_id
-
-            except Exception:
-
-                st.session_state.error = (
-                    "Đã xảy ra lỗi không mong muốn. Vui lòng thử lại sau."
-                )
-
-    # DISPLAY ERROR
-
-    if st.session_state.error:
-
-        st.error(st.session_state.error)
-
-        request_id = st.session_state.get("error_request_id")
-
-        if request_id:
-            st.caption(f"Mã yêu cầu: {request_id}")
-
-    # DISPLAY ANSWER
-
-    if st.session_state.result:
-
-        result = st.session_state.result
-
-        st.markdown(
-            """
-            <div class="result-section-heading">
-                <span>✦</span>
-                Kết quả trả lời
-            </div>
-            """,
-            unsafe_allow_html=True,
+def render_sources(sources):
+    st.markdown(f":material/menu_book: **Nguồn tham chiếu ({len(sources)})**")
+    cards = []
+    for source in sources:
+        title = html.escape(str(source.get("title") or "Tài liệu tham khảo"))
+        page = source.get("page")
+        page_html = (
+            f"<span>Trang {html.escape(str(page))}</span>"
+            if page is not None else ""
         )
+        cards.append(f"<li><strong>{title}</strong>{page_html}</li>")
+    st.html(f'<ul class="source-list">{"".join(cards)}</ul>')
 
-        st.markdown(
-            f"""
-            <div class="question-preview">
-                <div class="question-label">CÂU HỎI CỦA BẠN</div>
-                <div>{html.escape(st.session_state.last_question)}</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
 
-        # ANSWER
-
-        answer = result.get("answer")
-
-        if isinstance(answer, str) and answer.strip():
-
-            st.markdown(
-                f"""
-                <div class="answer-card">
-                    {html.escape(answer)}
-                </div>
-                """,
-                unsafe_allow_html=True,
+def render_feedback(turn):
+    saved = turn["rating"]
+    with st.container(key=f"vote-{turn['id']}"):
+        if saved == "already_rated":
+            st.html('<div class="feedback-existing" role="status">Câu trả lời này đã được đánh giá.</div>')
+        elif saved:
+            # Consume the animation on the first render after a confirmed save.
+            effect = " is-new" if turn.pop("animate_feedback", False) else ""
+            st.html(
+                f'<div class="feedback-confirm{effect}" role="status">'
+                'Đã ghi nhận, cảm ơn bạn!</div>'
             )
-
         else:
-            st.warning(
-                "Hệ thống chưa nhận được nội dung trả lời hợp lệ."
+            st.markdown("Bạn thấy hữu ích?")
+        for rating, icon, label in [
+            ("helpful", "thumb_up", "Hữu ích"),
+            ("not_helpful", "thumb_down", "Chưa hữu ích"),
+        ]:
+            st.button(
+                f":material/{icon}: {label}",
+                key=f"feedback_{rating}_{turn['id']}",
+                type="primary" if saved == rating else "secondary",
+                disabled=saved is not None,
+                on_click=rate_answer,
+                args=(turn, rating),
             )
+    if not saved and turn["feedback_error"]:
+        st.error(turn["feedback_error"])
 
-        # SOURCES
 
-        sources = result.get("sources", [])
-        status = result.get("status")
+def render_turn(turn):
+    with st.container(key=f"turn-{turn['id']}"):
+        question = html.escape(turn["question"])
+        st.html(f'<div class="question-preview">{question}</div>')
+        st.markdown(":material/chat: **InternHub QA**")
+        with st.container(key=f"response-{turn['id']}"):
+            if turn["status"] == "loading":
+                st.html('<div class="lookup" role="status">Đang tra cứu...</div>')
+                return
+            if turn["status"] == "error":
+                st.error(turn["error"])
+                if turn["request_id"]:
+                    with st.expander("Chi tiết lỗi"):
+                        st.caption(f"Mã hỗ trợ: {turn['request_id']}")
+                return
+            if turn["status"] == "no_information":
+                st.html('<strong class="no-info-label">Không tìm thấy thông tin</strong>')
 
-        if (
-            status != "no_information"
-            and isinstance(sources, list)
-            and sources
-        ):
-
-            st.markdown(
-                '<div class="source-heading">📚 Nguồn tham khảo</div>',
-                unsafe_allow_html=True,
-            )
-
-            for index, source in enumerate(sources, start=1):
-
-                if not isinstance(source, dict):
-                    continue
-
-                title = source.get("title") or "Tài liệu tham khảo"
-                page = source.get("page")
-
-                source_title = html.escape(str(title))
-
-                page_html = (
-                    f'<span class="source-page">'
-                    f'Trang {html.escape(str(page))}</span>'
-                    if page is not None else ""
-                )
-
-                st.markdown(
-                    f"""
-                    <div class="source-card">
-                        <span class="source-number">{index}</span>
-                        <span class="source-name">{source_title}</span>
-                        {page_html}
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-
-        # REQUEST ID & FEEDBACK
-
-        request_id = result.get("request_id")
-
-        if request_id:
-
-            st.caption(
-                f"Mã yêu cầu: {html.escape(str(request_id))}"
-            )
-
-            st.markdown(
-                "### Bạn có hài lòng với câu trả lời này không?"
-            )
-
-            if request_id in st.session_state.rated_request_ids:
-
-                st.success("Cảm ơn bạn đã gửi đánh giá!")
-
+            answer = turn["answer"].strip()
+            if answer:
+                st.html(f'<div class="answer-body">{html.escape(answer)}</div>')
             else:
+                st.warning("Hệ thống chưa nhận được nội dung trả lời hợp lệ.")
 
-                feedback_col1, feedback_col2 = st.columns(2)
-
-                with feedback_col1:
-
-                    if st.button(
-                        "👍 Hữu ích",
-                        key=f"feedback_helpful_{request_id}",
-                        use_container_width=True,
-                    ):
-
-                        try:
-                            submit_feedback(request_id, "helpful")
-
-                            if request_id not in st.session_state.rated_request_ids:
-                                st.session_state.rated_request_ids.append(
-                                    request_id
-                                )
-
-                            st.session_state.feedback_error = None
-
-                        except AskApiError as exc:
-                            st.session_state.feedback_error = exc.user_message
-
-                        st.rerun()
-
-                with feedback_col2:
-
-                    if st.button(
-                        "👎 Không hữu ích",
-                        key=f"feedback_not_helpful_{request_id}",
-                        use_container_width=True,
-                    ):
-
-                        try:
-                            submit_feedback(request_id, "not_helpful")
-
-                            if request_id not in st.session_state.rated_request_ids:
-                                st.session_state.rated_request_ids.append(
-                                    request_id
-                                )
-
-                            st.session_state.feedback_error = None
-
-                        except AskApiError as exc:
-                            st.session_state.feedback_error = exc.user_message
-
-                        st.rerun()
-
-                if st.session_state.feedback_error:
-                    st.error(st.session_state.feedback_error)
+            if turn["status"] == "answered" and turn["sources"]:
+                render_sources(turn["sources"])
+            render_feedback(turn)
 
 
-# =========================================
-# MAIN CONTENT - MENTOR / PO
-# =========================================
+def render_composer():
+    state = st.session_state
+    if "retry_question" in state:
+        state.question_input = state.pop("retry_question")
+    with st.container(key="composer"):
+        if state.input_error:
+            with st.container(key=f"validation-{state.input_error}"):
+                st.error("Vui lòng nhập câu hỏi trước khi gửi.")
+        else:
+            # Keep the form at the same render position while a request runs.
+            st.empty()
+        with st.form("ask_form"):
+            st.text_area(
+                "Câu hỏi của bạn",
+                placeholder="Nhập câu hỏi…",
+                height=80,
+                max_chars=2000,
+                label_visibility="collapsed",
+                key="question_input",
+            )
+            st.html(
+                '<div class="compose-details"><div class="compose-hint">'
+                '<kbd>Ctrl</kbd> + <kbd>Enter</kbd> gửi'
+                '<span> · <kbd>Enter</kbd> xuống dòng</span></div>'
+                '<span class="compose-count">0/2000</span></div>'
+            )
+            st.form_submit_button(
+                ":material/send: Gửi", type="primary", on_click=queue_question,
+                disabled="pending_ask" in state,
+            )
+        st.html('<div class="fine-print">Mỗi câu hỏi độc lập. Hãy đối chiếu nguồn.</div>')
 
+
+def render_intern():
+    st.html(f'<div class="qa-header">{brand_html()}<h1>Hỏi đáp thực tập</h1></div>')
+    with st.container(key="intern"):
+        with st.container(key="conversation"):
+            if not st.session_state.turns:
+                render_suggestions()
+            for turn in st.session_state.turns:
+                render_turn(turn)
+        render_composer()
+
+    # Only static, local code has script privileges. Never interpolate API or user data.
+    st.html(Path(__file__).parent / "assets" / "chat.html", unsafe_allow_javascript=True)
+    if "pending_ask" in st.session_state:
+        finish_question()
+
+
+if render_sidebar() == "Thực tập sinh":
+    render_intern()
 else:
     render_statistics()
-
-
-# =========================================
-# GLOBAL FOOTER
-# =========================================
-
-st.markdown(
-    """
-    <div class="main-footer">
-        InternHub · Trợ lý hỏi đáp thực tập
-        <br>
-        Hỗ trợ tra cứu thông tin từ sổ tay thực tập
-        <br>
-        <span>
-            Thông tin trả lời cần được đối chiếu với tài liệu nguồn.
-        </span>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
+    st.markdown(
+        """
+        <div class="main-footer">
+            InternHub · Trợ lý hỏi đáp thực tập
+            <br>
+            Hỗ trợ tra cứu thông tin từ sổ tay thực tập
+            <br>
+            <span>
+                Thông tin trả lời cần được đối chiếu với tài liệu nguồn.
+            </span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
