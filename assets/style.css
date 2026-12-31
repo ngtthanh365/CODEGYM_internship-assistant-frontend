@@ -91,6 +91,7 @@ section[data-testid="stSidebar"]:not([data-collapsed="true"]):not([aria-expanded
 }
 
 .brand-lockup img {
+    filter: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='navy' color-interpolation-filters='sRGB'%3E%3CfeComponentTransfer%3E%3CfeFuncR type='table' tableValues='.153 .153 .153 .153 .2 .25 .3 .35 .4 .45 .5 .55 .6 .65 .7 .75 .8 .85 .9 .95 1'/%3E%3CfeFuncG type='table' tableValues='.157 .157 .157 .157 .2 .25 .3 .35 .4 .45 .5 .55 .6 .65 .7 .75 .8 .85 .9 .95 1'/%3E%3CfeFuncB type='table' tableValues='0 .05 .1 .15 .2 .25 .3 .35 .4 .514 .514 .514 .6 .65 .7 .75 .8 .85 .9 .95 1'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3C/svg%3E#navy");
     aspect-ratio: 156 / 57;
     object-fit: contain;
     width: 156px;
