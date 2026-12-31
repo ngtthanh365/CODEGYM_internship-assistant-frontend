@@ -1,0 +1,125 @@
+<script>
+(() => {
+    const root = document.querySelector(".st-key-dashboard");
+    if (!root || root.dataset.pagingReady) return;
+    root.dataset.pagingReady = "true";
+
+    // Keep only the selected group and page while Streamlit replaces the overview.
+    let group, page = 0, current;
+    function setup() {
+        const details = root.querySelector(".stats-details");
+        if (details === current) return;
+        current = details;
+        root.onpointerdown = null;
+        if (!details) return;
+        const filters = details.querySelector(".details-filters");
+        const nav = details.querySelector(".details-pages");
+        const [prev, next] = nav.querySelectorAll("button");
+        if (group) filters.querySelector('input[value="' + group + '"]').checked = true;
+        function display(index) {
+            group = filters.querySelector("input:checked").value;
+            const pages = details.querySelectorAll("table.stats-" + group + " tbody");
+            nav.hidden = !pages.length;
+            page = Math.max(0, Math.min(index, pages.length - 1));
+            if (!pages.length) return;
+            pages.forEach((body, i) => body.hidden = i !== page);
+            nav.querySelector("span").textContent = pages[page].dataset.range;
+            nav.querySelector("strong").textContent = (page + 1) + " / " + pages.length;
+            prev.disabled = page === 0;
+            next.disabled = page === pages.length - 1;
+        }
+        filters.onchange = () => display(0);
+        prev.onclick = () => display(page - 1);
+        next.onclick = () => display(page + 1);
+        display(page);
+
+        const plot = root.querySelector(".stats-plot");
+        if (plot) bindDailyTooltip(plot);
+
+        const chart = root.querySelector(".stats-feedback");
+        if (chart) bindTooltip(chart);
+    }
+
+    function bindDailyTooltip(plot) {
+        const tip = plot.querySelector(".stats-tip");
+        const hide = () => {
+            tip.hidden = true;
+            tip.removeAttribute("style");
+        };
+        function follow(event) {
+            if (event.pointerType !== "mouse" || tip.hidden) return;
+            const rect = plot.getBoundingClientRect();
+            const x = event.clientX - rect.left;
+            const y = event.clientY - rect.top;
+            const gap = 12;
+            const width = tip.offsetWidth;
+            const height = tip.offsetHeight;
+            const left = x + gap + width <= rect.width ? x + gap : x - gap - width;
+            const top = y >= height + gap ? y - gap - height : y + gap;
+            Object.assign(tip.style, {
+                transform: "none", right: "auto", bottom: "auto",
+                left: Math.max(0, left) + "px", top: top + "px"
+            });
+        }
+        for (const day of plot.querySelectorAll("li")) {
+            const show = event => {
+                tip.textContent = day.dataset.tip;
+                tip.hidden = false;
+                follow(event);
+            };
+            day.onpointerenter = day.onfocus = show;
+            day.onpointermove = follow;
+            day.onpointerleave = event => {
+                if (event.pointerType !== "touch") hide();
+            };
+            day.onblur = hide;
+        }
+        plot.onkeydown = event => {
+            if (event.key === "Escape") hide();
+        };
+    }
+
+    function bindTooltip(chart) {
+        const ring = chart.firstElementChild;
+        const legend = chart.querySelector(".stats-legend").children;
+        const tip = chart.querySelector(".stats-tip");
+        const share = parseFloat(ring.style.getPropertyValue("--share")) / 100;
+        function show(segment) {
+            const text = segment?.getAttribute("aria-label");
+            tip.hidden = !text;
+            if (text && tip.textContent !== text) tip.textContent = text;
+        }
+        function inspect(event) {
+            // The conic gradient starts at twelve o'clock and runs clockwise.
+            const rect = ring.getBoundingClientRect();
+            const x = event.clientX - rect.left - rect.width / 2;
+            const y = event.clientY - rect.top - rect.height / 2;
+            // Touch hit testing can snap to the inner label. Use actual coordinates.
+            const radius = Math.hypot(x, y);
+            if (radius < ring.firstElementChild.offsetWidth / 2 || radius > rect.width / 2) {
+                return show(null);
+            }
+            const turn = (Math.atan2(x, -y) / (2 * Math.PI) + 1) % 1;
+            show(legend[turn < share ? 0 : 1]);
+        }
+        ring.onpointermove = inspect;
+        ring.onpointerdown = inspect;
+        ring.onpointerleave = event => {
+            if (event.pointerType !== "touch") show(null);
+        };
+        for (const item of legend) {
+            item.onfocus = () => show(item);
+            item.onblur = () => show(null);
+        }
+        root.onpointerdown = event => {
+            if (!ring.contains(event.target)) show(null);
+        };
+        chart.onkeydown = event => {
+            if (event.key === "Escape") show(null);
+        };
+    }
+
+    new MutationObserver(setup).observe(root, {subtree: true, childList: true});
+    setup();
+})();
+</script>
